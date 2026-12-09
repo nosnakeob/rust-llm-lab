@@ -157,7 +157,7 @@ mod tests {
     #[ignore]
     async fn test_load_gguf() -> Result<()> {
         let registry = crate::model::registry::ModelRegistry::new()?;
-        let hub_info = registry.get("qwen3.4b_q4")?;
+        let hub_info = registry.get("qwen3_5.4b_q4")?;
         let model_path = download_gguf(&hub_info.model_repo, &hub_info.model_file).await?;
         assert!(model_path.exists());
         Ok(())

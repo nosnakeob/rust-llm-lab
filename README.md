@@ -12,8 +12,8 @@
 
 | 特性 | 说明 |
 |------|------|
-| **简洁 API** | 字符串标识符选择模型：`"qwen3"` / `"qwen3.8b_q4"` |
-| **多模型支持** | Qwen3 系列（4B/8B/14B/32B），通过 `models.toml` 配置 |
+| **简洁 API** | 字符串标识符选择模型：`"qwen3_5"` / `"qwen3_5.9b_q4"` |
+| **多模型支持** | Qwen3.5/3.8/VL/MoE 系列，通过 `models.toml` 配置 |
 | **双格式支持** | GGUF 量化 + Safetensors 完整版，自动识别分发 |
 | **流式输出** | 基于 `async-stream` 的实时 Token 流 |
 | **GPU 加速** | CUDA / cuDNN / flash-attn |
@@ -60,7 +60,7 @@ cargo run --release --example vision -- 图片路径 "描述这张图"  # 多模
 use candle_llm_chat::pipe::ChatPipeline;
 use futures_util::{StreamExt, pin_mut};
 
-// 使用 models.toml 里 [qwen3] 下 default = true 的模型
+// 使用 models.toml 里 [qwen3_5] 下 default = true 的模型
 let mut pipe = ChatPipeline::default().await?;
 
 let stream = pipe.chat("介绍一下自己");
@@ -169,16 +169,16 @@ examples/
 
 ```rust
 // 架构默认模型
-let pipe = ChatPipeline::with_default_config("qwen3").await?;
+let pipe = ChatPipeline::with_default_config("qwen3_5").await?;
 
 // GGUF 量化版（体积小、速度快）
-let pipe = ChatPipeline::with_default_config("qwen3.4b_q4").await?;
+let pipe = ChatPipeline::with_default_config("qwen3_5.4b_q4").await?;
 
 // Safetensors 完整版（精度更高）
-let pipe = ChatPipeline::with_default_config("qwen3.8b_base").await?;
+let pipe = ChatPipeline::with_default_config("qwen3_5.9b_q4").await?;
 
 // 用 Agent 指定模型
-let mut agent = Agent::with_model("qwen3.4b_q4").await?;
+let mut agent = Agent::with_model("qwen3_5.4b_q4").await?;
 ```
 
 ### 自定义推理参数
@@ -193,7 +193,7 @@ let config = InferenceConfig {
     ..Default::default()
 };
 
-let mut pipe = ChatPipeline::new("qwen3.8b_q4", config).await?;
+let mut pipe = ChatPipeline::new("qwen3_5.9b_q4", config).await?;
 ```
 
 ### 自定义工具

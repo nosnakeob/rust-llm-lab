@@ -30,7 +30,7 @@ pub struct Agent {
 impl Agent {
     /// 默认模型 + 默认工具（read_file、web_fetch）
     pub async fn new() -> Result<Self> {
-        let mut agent = Self::with_model_and_tools("qwen3", ToolRegistry::new()).await?;
+        let mut agent = Self::with_model_and_tools("qwen3_5", ToolRegistry::new()).await?;
         agent.register_default_tools()?;
         Ok(agent)
     }

@@ -272,14 +272,14 @@ mod tests {
 
         // 测试加载 GGUF 量化模型
         assert!(
-            ModelLoader::load(registry.get("qwen3.4b_q4")?, &device)
+            ModelLoader::load(registry.get("qwen3_5.4b_q4")?, &device)
                 .await
                 .is_ok()
         );
 
         // 测试加载 Safetensors 完整模型
         assert!(
-            ModelLoader::load(registry.get("qwen3.4b_base")?, &device)
+            ModelLoader::load(registry.get("qwen3_5.4b_q4")?, &device)
                 .await
                 .is_ok()
         );

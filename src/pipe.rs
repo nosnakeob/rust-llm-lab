@@ -122,7 +122,7 @@ impl ChatPipeline {
     }
 
     pub async fn default() -> Result<Self> {
-        Self::with_default_config("qwen3").await
+        Self::with_default_config("qwen3_5").await
     }
 
     /// 流式对话（纯文本）
@@ -549,7 +549,7 @@ mod tests {
     async fn test_pipeline() -> Result<()> {
         tracing_subscriber::fmt::init();
 
-        let mut pipe = ChatPipeline::with_default_config("qwen3.4b_abliterated").await?;
+        let mut pipe = ChatPipeline::with_default_config("qwen3_5.4b_q4").await?;
 
         for _ in 0..3 {
             let prompt_str = "介绍一下你自己".to_string();

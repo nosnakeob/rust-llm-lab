@@ -46,8 +46,8 @@ impl ModelRegistry {
 
     /// 获取模型配置
     ///
-    /// - `"qwen3.8b_q4"`：取指定变体
-    /// - `"qwen3"`：取该架构下 `default = true` 的变体
+    /// - `"qwen3_5.9b_q4"`：取指定变体
+    /// - `"qwen3_5"`：取该架构下 `default = true` 的变体
     pub fn get(&self, model_id: &str) -> Result<&HubInfo> {
         let (arch_str, variant) = match model_id.split_once('.') {
             Some((arch, variant)) => (arch, Some(variant)),
@@ -82,21 +82,21 @@ mod tests {
         let registry = ModelRegistry::new()?;
 
         // 指定变体
-        let model = registry.get("qwen3.4b_q4")?;
-        assert_eq!(model.model_repo, "byteshape/Qwen3-4B-Instruct-2507-GGUF");
+        let model = registry.get("qwen3_5.4b_q4")?;
+        assert_eq!(model.model_repo, "unsloth/Qwen3.5-4B-GGUF");
 
         // 基础模型
-        let model = registry.get("qwen3.8b_base")?;
-        assert_eq!(model.model_repo, "Qwen/Qwen3-8B");
+        let model = registry.get("qwen3_5.9b_q4")?;
+        assert_eq!(model.model_repo, "unsloth/Qwen3.5-9B-GGUF");
 
         // 只给架构名：取 default
-        let default_qwen3 = registry.get("qwen3")?;
-        assert_eq!(default_qwen3.model_repo, "Qwen/Qwen3-8B-GGUF");
+        let default_qwen3 = registry.get("qwen3_5")?;
+        assert_eq!(default_qwen3.model_repo, "unsloth/Qwen3.5-4B-GGUF");
         assert!(default_qwen3.default);
 
         // 不存在的架构和变体均报错
         assert!(registry.get("unknown").is_err());
-        assert!(registry.get("qwen3.NonExistent").is_err());
+        assert!(registry.get("qwen3_5.NonExistent").is_err());
 
         Ok(())
     }
@@ -108,15 +108,15 @@ mod tests {
 
         // 基础模型：没有单独 tokenizer，等于自身
         assert_eq!(
-            registry.get("qwen3.8b_base")?.tokenizer_repo,
-            "Qwen/Qwen3-8B"
+            registry.get("qwen3_5.9b_q4")?.tokenizer_repo,
+            "unsloth/Qwen3.5-9B-GGUF"
         );
 
         // GGUF 量化：tokenizer 来自非 GGUF 仓库（显式配置）
-        assert_eq!(registry.get("qwen3.8b_q4")?.tokenizer_repo, "Qwen/Qwen3-8B");
+        assert_eq!(registry.get("qwen3_5.9b_q4")?.tokenizer_repo, "unsloth/Qwen3.5-9B-GGUF");
         assert_eq!(
-            registry.get("qwen3.4b_q4")?.tokenizer_repo,
-            "Qwen/Qwen3-4B-Instruct-2507"
+            registry.get("qwen3_5.4b_q4")?.tokenizer_repo,
+            "unsloth/Qwen3.5-4B-GGUF"
         );
 
         // GGUF 仓库自带 tokenizer：回退为自身
