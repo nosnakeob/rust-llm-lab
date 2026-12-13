@@ -95,27 +95,7 @@ fn l2_norm(x: &Tensor) -> Result<Tensor> {
     x.broadcast_mul(&inv_norm)
 }
 
-/// 把 dim 上的 n 个头平铺成 repeats*n 个：第 h 个输出头取第 h % n 个输入头。
-///
-/// 必须与 quantized 路径（src/model/qwen3_5/quantized.rs 的 tile_heads）以及
-/// llama.cpp qwen35 的 ggml_repeat_4d 一致。
-///
-/// 旧的 repeat_interleave 写法是逐头交错（输出头 h 取输入头 h / repeats），
-/// 只在 num_v_heads == num_k_heads 时与平铺等价。27B 是 48 v-head / 16 k-head
-/// （repeats = 3），交错展开会让每个 v 头读到错误的 k 头，输出直接乱码。
-fn tile_heads(x: &Tensor, repeats: usize, dim: usize) -> Result<Tensor> {
-    if repeats == 1 {
-        return Ok(x.clone());
-    }
-    let mut dims = x.dims().to_vec();
-    dims[dim] *= repeats;
-    let final_dims = dims.clone();
-    let x = x.unsqueeze(dim)?;
-    let mut expand_dims = x.dims().to_vec();
-    expand_dims[dim] = repeats;
-    let expanded = x.expand(expand_dims.as_slice())?;
-    expanded.reshape(final_dims.as_slice())
-}
+use super::tile_heads;
 
 #[derive(Debug, Clone)]
 pub struct Qwen3_5GatedDeltaNet {
@@ -809,7 +789,7 @@ impl ModelForCausalLM {
 mod tests {
     use super::*;
 
-    /// 48 v-head / 16 k-head（27B 实配，repeats = 3）：输出头 h 必须取输入头 h % 16。
+    /// 48 v-head / 16 k-head（repeats = 3）：输出头 h 必须取输入头 h % 16。
     ///
     /// 专门防 repeat_interleave 时代的乱码缺陷复活 —— 那种写法下输出头 h
     /// 取的是输入头 h / 3，与平铺只在极少数 h 上偶然相同。

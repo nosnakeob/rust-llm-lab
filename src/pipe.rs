@@ -1,20 +1,17 @@
 use crate::model::ModelInference;
-use crate::model::VisionInput;
 use crate::model::config::{InferenceConfig, ModelLoader};
 use crate::model::registry::ModelRegistry;
-use crate::utils::chat::ChatContext;
+use crate::utils::chat::{ChatContext, Message, Role};
 use crate::utils::sampling::Sampler;
 use anyhow::{Error, Result};
 use async_stream::try_stream;
 use candle::{DType, Tensor};
-use candle_examples::token_output_stream::TokenOutputStream;
 use futures_core::stream::Stream;
 use serde_json::Value;
 use std::fs;
-use std::pin::Pin;
+use std::sync::Arc;
+use tokenizers::Tokenizer;
 use tracing::info;
-
-use crate::model::qwen3_vl::{self, Qwen3VL};
 
 /// 最近一次生成的真实耗时数据
 ///
@@ -25,6 +22,8 @@ use crate::model::qwen3_vl::{self, Qwen3VL};
 pub struct DecodeStats {
     /// 生成的 token 数（不含 prefill）
     pub tokens: usize,
+    pub reused_tokens: usize,
+    pub prompt_tokens: usize,
     /// 从开始到首 token 可以输出之间的耗时（prompt 编码 + 首 token）
     pub prefill_secs: f64,
     /// 首 token 之后逐 token 解码的耗时
@@ -35,7 +34,7 @@ impl DecodeStats {
     /// 稳态 decode 速率（token/s）
     pub fn tok_per_sec(&self) -> f64 {
         if self.decode_secs > 0.0 {
-            self.tokens as f64 / self.decode_secs
+            self.tokens.saturating_sub(1) as f64 / self.decode_secs
         } else {
             0.0
         }
@@ -44,9 +43,13 @@ impl DecodeStats {
 
 pub struct ChatPipeline {
     model: Box<dyn ModelInference>,
-    tos: TokenOutputStream,
+    tokenizer: Arc<Tokenizer>,
     sampler: Sampler,
     ctx: ChatContext,
+    prefix: Vec<u32>,
+    checkpoint: usize,
+    pending: Option<usize>,
+    tool_prompt: Option<usize>,
     infer_conf: InferenceConfig,
     eos_token_id: u32,
     /// 额外需要停止的 token id（如 <|im_end|>，Qwen3.5 config 的 eos 是 <|endoftext|>
@@ -67,7 +70,6 @@ impl ChatPipeline {
         let registry = ModelRegistry::new()?;
         let hub_info = registry.get(model_id)?;
         let device = &config.device;
-        let arch = model_id.split_once('.').map(|(a, _)| a).unwrap_or(model_id);
 
         let sampler = Sampler::new(config.seed, Some(config.temperature), config.top_p);
 
@@ -77,10 +79,7 @@ impl ChatPipeline {
             ctx.enable_thinking = true;
         }
 
-        let (model, tokenizer, eos_token_id, stop_tokens) = if arch == "qwen3_vl" {
-            let (vl, tok, eos) = Qwen3VL::load(&hub_info, device).await?;
-            (Box::new(vl) as Box<dyn ModelInference>, tok, eos, vec![])
-        } else {
+        let (model, tokenizer, eos_token_id, stop_tokens) = {
             let pth = crate::utils::hf::fetch(
                 &crate::utils::hf::model_repo(&hub_info.tokenizer_repo)?,
                 "config.json",
@@ -106,9 +105,13 @@ impl ChatPipeline {
 
         Ok(Self {
             model,
-            tos: TokenOutputStream::new(tokenizer),
+            tokenizer: Arc::new(tokenizer),
             sampler,
             ctx,
+            prefix: vec![],
+            checkpoint: 0,
+            pending: None,
+            tool_prompt: None,
             infer_conf: config,
             eos_token_id,
             stop_tokens,
@@ -127,53 +130,29 @@ impl ChatPipeline {
 
     /// 流式对话（纯文本）
     pub fn chat<'a>(&'a mut self, prompt: &'a str) -> impl Stream<Item = Result<String>> + 'a {
-        self.ctx.push_msg(prompt);
-        self.decode(None)
-    }
-
-    /// 流式对话（多模态，支持图片）
-    ///
-    /// 预处理失败或模型不支持视觉时，返回一条说明文字而不是报错，
-    /// 保持流式接口的返回类型统一。
-    pub fn chat_with_images<'a>(
-        &'a mut self,
-        prompt: &'a str,
-        images: &'a [&'a str],
-    ) -> Pin<Box<dyn Stream<Item = Result<String>> + 'a>> {
-        match self.prepare_vision(prompt, images) {
-            Err(e) => Box::pin(try_stream! { yield format!("[图像预处理失败: {e}]"); }),
-            Ok(None) => Box::pin(try_stream! { yield "[模型不支持视觉输入]".to_string(); }),
-            Ok(Some((pixel_values, image_grid_thw, token_id, full_prompt))) => {
-                self.ctx.push_msg(&full_prompt);
-                Box::pin(self.decode(Some((pixel_values, image_grid_thw, token_id))))
-            }
-        }
+        self.push_user_message(prompt);
+        self.decode()
     }
 
     /// 完整响应对话（用于 Agent tool calling 循环）
     ///
     /// 调用方负责将 user message 推入 context。
     pub async fn chat_full(&mut self) -> Result<String> {
-        self.generate_inner(None).await
+        let mut stream = std::pin::pin!(self.decode());
+        let mut answer = String::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            answer.push_str(&chunk?);
+        }
+        Ok(answer)
     }
 
-    /// 完整响应对话（多模态，支持图片）
-    pub async fn chat_full_with_images(&mut self, prompt: &str, images: &[&str]) -> Result<String> {
-        let (pixel_values, image_grid_thw, token_id, full_prompt) = self
-            .prepare_vision(prompt, images)?
-            .ok_or_else(|| anyhow!("model does not support vision"))?;
-        self.ctx.push_msg(&full_prompt);
-        self.generate_inner(Some((pixel_values, image_grid_thw, token_id)))
-            .await
-    }
-
-    // ─── Agent 接口 ──────────────────────────────────────────────────────
-
-    /// 清空对话历史（保留 system prompt），同时丢弃 KV cache / GDN 状态
-    ///
-    /// 对不支持清缓存的模型（Qwen3-MoE、Qwen3-VL）在已有上下文时会返回错误。
+    /// 清空历史及推理状态，保留系统消息。
     pub fn clear_history(&mut self) -> Result<()> {
+        self.rollback_pending();
+        self.prefix.clear();
+        self.checkpoint = 0;
         self.ctx.clear_history();
+        self.last_split = None;
         self.last_stats = None;
         self.model.reset_kv_cache()
     }
@@ -186,71 +165,92 @@ impl ChatPipeline {
     }
 
     pub fn inject_system_prompt(&mut self, system_prompt: &str) -> Result<()> {
-        self.ctx.push_system(system_prompt);
+        self.rollback_pending();
+        if let Some(i) = self.tool_prompt {
+            self.ctx.messages[i].content = system_prompt.into();
+        } else {
+            self.ctx
+                .messages
+                .insert(0, Message::new(Role::System, system_prompt));
+            self.tool_prompt = Some(0);
+        }
         Ok(())
     }
 
     pub fn push_user_message(&mut self, message: &str) {
-        self.ctx.push_msg(message);
+        self.rollback_pending();
+        self.pending = Some(self.ctx.messages.len());
+        self.ctx.push_message(Role::User, message);
     }
 
     pub fn push_tool_result(&mut self, result: &str) -> Result<()> {
-        self.ctx.push_msg_system(result);
+        let ids = self.str2tokens(result)?;
+        let budget = std::env::var("CHAT_TOOL_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1024usize);
+        if ids.len() > budget {
+            let text = self
+                .tokenizer
+                .decode(&ids[..budget], true)
+                .map_err(Error::msg)?;
+            self.ctx.push_tool(&format!("{text}…[工具结果已截断]"));
+        } else {
+            self.ctx.push_tool(result);
+        }
         Ok(())
     }
 
-    pub fn push_assistant_continuation(&mut self) -> Result<()> {
-        self.ctx.push_assistant("");
-        Ok(())
+    fn rollback_pending(&mut self) {
+        if let Some(n) = self.pending.take() {
+            self.ctx.messages.truncate(n);
+            self.prefix.clear();
+            self.checkpoint = 0;
+        }
+        self.last_stats = None;
+        self.last_split = None;
     }
 
     // ─── 内部方法 ────────────────────────────────────────────────────────
 
-    /// 图像预处理，返回 (pixel_values, image_grid_thw, image_token_id, 带占位符的 prompt)
-    ///
-    /// 模型不支持视觉时返回 Ok(None)。
-    fn prepare_vision(
-        &self,
-        prompt: &str,
-        images: &[&str],
-    ) -> Result<Option<(Tensor, Tensor, u32, String)>> {
-        let Some(vision_config) = self.model.vision_config() else {
-            return Ok(None);
-        };
-        let preprocessed =
-            qwen3_vl::preprocess_images(images, &vision_config, &self.infer_conf.device)?;
-        let full_prompt = qwen3_vl::build_vision_prompt(prompt, preprocessed.num_placeholders);
-        Ok(Some((
-            preprocessed.pixel_values,
-            preprocessed.image_grid_thw,
-            vision_config.image_token_id,
-            full_prompt,
-        )))
-    }
-
-    /// 唯一的解码循环，流式产出文本块。
-    ///
-    /// `vision_data` 为 (pixel_values, image_grid_thw, image_token_id)，纯文本传 None。
-    /// 生成结束后把完整回答写回上下文并清理 token 流缓冲，两条路径（流式/非流式）
-    /// 行为因此完全一致。
-    fn decode<'a>(
-        &'a mut self,
-        vision_data: Option<(Tensor, Tensor, u32)>,
-    ) -> impl Stream<Item = Result<String>> + 'a {
+    fn decode(&mut self) -> impl Stream<Item = Result<String>> + '_ {
         try_stream! {
-            // 先清缓存再渲染 prompt：清缓存必须在编码之前，否则首 token 会带旧状态
-            self.model.reset_kv_cache()?;
-
+            self.last_stats = None;
+            self.last_split = None;
+            let start = std::time::Instant::now();
+            let old = std::mem::take(&mut self.prefix);
             let rendered = self.ctx.render()?;
             let mut ctx_tokens = self.str2tokens(&rendered)?;
-
-            let vision: Option<VisionInput> = vision_data.map(|(pixel_values, image_grid_thw, token_id)| {
-                VisionInput {
-                    pixel_values,
-                    image_grid_thw,
-                    image_token_span: qwen3_vl::find_image_token_span(&ctx_tokens, token_id),
-                }
-            });
+            let limit = self.model.context_limit().unwrap_or(usize::MAX);
+            let n = self.infer_conf.sample_len;
+            if n == 0 || ctx_tokens.is_empty() || ctx_tokens.len().saturating_add(n-1) > limit {
+                Err(anyhow!("invalid context: prompt={}, requested={n}, capacity={limit}",ctx_tokens.len()))?;
+            }
+            let reuse = self.model.prefix_reuse()
+                && std::env::var("Q35_REUSE").as_deref()==Ok("1");
+            // Qwen strips the empty thinking block from historical replies. Keep
+            // a checkpoint before the assistant header, alongside the live tail.
+            let checkpoint=std::mem::take(&mut self.checkpoint);
+            let reused = if reuse && !old.is_empty() && old.len()<ctx_tokens.len() && ctx_tokens.starts_with(&old) {
+                old.len()
+            } else if reuse && checkpoint>0 && checkpoint<ctx_tokens.len() && checkpoint<=old.len()
+                && ctx_tokens.starts_with(&old[..checkpoint]) {
+                self.model.restore_prefix()?;
+                checkpoint
+            } else {
+                self.model.reset_kv_cache()?;
+                0
+            };
+            let mut offset=reused;
+            if reuse && let Some(id)=self.tokenizer.token_to_id("<|im_start|>")
+                && let Some(split)=ctx_tokens.iter().rposition(|&t| t==id)
+                && split>reused {
+                let x=Tensor::new(&ctx_tokens[reused..split],&self.infer_conf.device)?.unsqueeze(0)?;
+                let _=self.model.forward(&x,reused)?;
+                self.model.save_prefix()?;
+                self.checkpoint=split;
+                offset=split;
+            }
 
             if std::env::var_os("Q35_PERF").is_some() {
                 tracing::info!(
@@ -260,27 +260,26 @@ impl ChatPipeline {
                 );
             }
 
-            let start = std::time::Instant::now();
-            self.last_split = None; // 每轮重新累计
             let ans_start_idx = ctx_tokens.len();
             let mut answer = String::with_capacity(1024);
+            let mut answer_end = ans_start_idx;
+            // A dropped stream drops its partial UTF-8 decoder with it.
+            let tokenizer = Arc::clone(&self.tokenizer);
+            let mut decoder = tokenizer.decode_stream(true);
             let mut decoded = 0usize;
-            let mut decode_start: Option<std::time::Instant> = None;
+            let mut prefill_secs = 0.; let mut decode_secs = 0.;
 
             for index in 0..self.infer_conf.sample_len {
                 let t0 = std::time::Instant::now();
 
-                // 首个 token 走完整 prompt（可能含图像），之后每次只喂上一个 token
-                let (input_pos, vision_ref, penalty_from) = if index == 0 {
-                    (0, vision.as_ref(), None)
+                // 首个 token 走完整 prompt，之后每次只喂上一个 token
+                let (input_pos, penalty_from) = if index == 0 {
+                    (offset, None)
                 } else {
-                    if decode_start.is_none() {
-                        decode_start = Some(std::time::Instant::now());
-                    }
-                    (ans_start_idx + index - 1, None, Some(ans_start_idx))
+                    (ans_start_idx + index - 1, Some(ans_start_idx))
                 };
 
-                let next_token = self.gen_next_token(&ctx_tokens, input_pos, penalty_from, vision_ref)?;
+                let next_token = self.gen_next_token(&ctx_tokens, input_pos, penalty_from)?;
 
                 // 只记录 CPU 侧提交耗时，不含 GPU 排队；打开后每 token 多一次同步，仅用于诊断
                 if std::env::var_os("Q35_PERF").is_some() && index < 200 {
@@ -290,43 +289,30 @@ impl ChatPipeline {
                     );
                 }
 
+                if index == 0 { prefill_secs = start.elapsed().as_secs_f64(); }
+                else { decode_secs += t0.elapsed().as_secs_f64(); }
                 ctx_tokens.push(next_token);
                 decoded += 1;
 
-                if let Some(t) = self.tos.next_token(next_token)? {
+                if self.is_stop_token(next_token) { break; }
+                answer_end = ctx_tokens.len();
+                if let Some(t) = decoder.step(next_token).map_err(Error::msg)? {
                     answer.push_str(&t);
                     yield t;
                 }
-
-                if self.is_stop_token(next_token) {
-                    break;
-                }
             }
 
-            if let Some(ds) = decode_start {
-                let stats = DecodeStats {
-                    tokens: decoded,
-                    prefill_secs: ds.duration_since(start).as_secs_f64(),
-                    decode_secs: ds.elapsed().as_secs_f64(),
-                };
-                if stats.decode_secs > 0.0 {
-                    info!(
-                        "[q35-perf] decode: {} tok in {:.3}s = {:.2} tok/s",
-                        stats.tokens,
-                        stats.decode_secs,
-                        stats.tok_per_sec()
-                    );
-                }
-                self.last_stats = Some(stats);
+            // A hard token limit can split a multi-byte character.
+            let complete = tokenizer.decode(&ctx_tokens[ans_start_idx..answer_end], true).map_err(Error::msg)?;
+            let rest = complete.strip_prefix(&answer).ok_or_else(|| anyhow!("stream and batch decode disagree"))?;
+            if !rest.is_empty() { yield rest.to_owned(); }
+            self.ctx.push_assistant(&complete);
+            self.pending = None;
+            self.last_stats = Some(DecodeStats { tokens: decoded, prefill_secs, decode_secs, reused_tokens: reused, prompt_tokens: ans_start_idx });
+            if reuse {
+                // The sampled last token has not been forwarded yet.
+                self.prefix.extend_from_slice(&ctx_tokens[..ctx_tokens.len()-1]);
             }
-
-            if let Some(t) = self.tos.decode_rest()? {
-                answer.push_str(&t);
-                yield t;
-            }
-
-            self.ctx.push_msg(&answer);
-            self.tos.clear();
 
             let elapsed = start.elapsed().as_secs_f64();
             if elapsed > 0.0 {
@@ -339,33 +325,13 @@ impl ChatPipeline {
         }
     }
 
-    /// 非流式入口：把 decode 跑到结束并收集完整回答
-    fn generate_inner(
-        &mut self,
-        vision_data: Option<(Tensor, Tensor, u32)>,
-    ) -> impl std::future::Future<Output = Result<String>> + '_ {
-        async move {
-            let stream = self.decode(vision_data);
-            let mut stream = std::pin::pin!(stream);
-            let mut answer = String::with_capacity(1024);
-            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-                answer.push_str(&chunk?);
-            }
-            Ok(answer)
-        }
-    }
-
     /// 判断是否命中停止 token（eos 或额外 stop tokens）
     fn is_stop_token(&self, t: u32) -> bool {
         t == self.eos_token_id || self.stop_tokens.contains(&t)
     }
 
     fn str2tokens(&mut self, string: &str) -> Result<Vec<u32>> {
-        let tokens = self
-            .tos
-            .tokenizer()
-            .encode(string, true)
-            .map_err(Error::msg)?;
+        let tokens = self.tokenizer.encode(string, true).map_err(Error::msg)?;
         let ids = tokens.get_ids().to_vec();
         if std::env::var("Q35_DEBUG_IDS").is_ok() {
             eprintln!(
@@ -374,7 +340,7 @@ impl ChatPipeline {
                 &ids[..ids.len().min(20)],
                 &ids[ids.len().saturating_sub(10)..]
             );
-            let toks = self.tos.tokenizer();
+            let toks = &self.tokenizer;
             for id in ids.iter().take(6).chain(ids.iter().rev().take(4)) {
                 eprintln!("  id={id} -> {:?}", toks.id_to_token(*id));
             }
@@ -387,11 +353,10 @@ impl ChatPipeline {
         ctx_tokens: &[u32],
         idx_pos: usize,
         ans_start_idx: Option<usize>,
-        vision: Option<&VisionInput>,
     ) -> Result<u32> {
         let input_arr = match ans_start_idx {
             Some(_) => &[*ctx_tokens.last().unwrap()],
-            None => ctx_tokens,
+            None => &ctx_tokens[idx_pos..],
         };
 
         let t0 = std::time::Instant::now();
@@ -400,7 +365,7 @@ impl ChatPipeline {
             self.model.forward_token(input_arr[0], idx_pos)?
         } else {
             let input = Tensor::new(input_arr, &self.infer_conf.device)?.unsqueeze(0)?;
-            self.model.forward(&input, idx_pos, vision)?
+            self.model.forward(&input, idx_pos)?
         };
         let t_forward = std::time::Instant::now();
         // 展平 leading 维度（GGUF 返回 (1, 1, vocab_size)，sample 需要 (vocab_size,)）
@@ -565,4 +530,16 @@ mod tests {
 
         Ok(())
     }
+}
+
+#[test]
+fn decode_rate_excludes_first_token() {
+    let mut s = DecodeStats {
+        tokens: 3,
+        decode_secs: 0.5,
+        ..Default::default()
+    };
+    assert_eq!(s.tok_per_sec(), 4.);
+    s.tokens = 1;
+    assert_eq!(s.tok_per_sec(), 0.);
 }

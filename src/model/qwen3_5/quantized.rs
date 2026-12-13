@@ -16,6 +16,7 @@ use std::io::{Read, Seek};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "cuda")]
 use super::graph::DecodeGraph;
 use super::kv_buffer::FixedKvCache;
 
@@ -321,7 +322,7 @@ pub fn bucket_check_enabled() -> bool {
     *CACHED.get_or_init(|| std::env::var("Q35_BUCKET_CHECK").is_ok_and(|v| v == "1"))
 }
 
-fn use_concat_kv() -> bool {
+pub(super) fn use_concat_kv() -> bool {
     std::env::var("Q35_CONCAT_KV").is_ok_and(|v| v == "1")
 }
 
@@ -452,13 +453,7 @@ impl AttentionWeights {
                 // 图内读整段（形状恒定），eager 只读到已写位置。
                 stage!("attn.kv_read");
                 let (k, v) = match ctx.cap {
-                    Some(cap) => {
-                        let (kf, vf) = cache.full();
-                        if cap != cache.max_seq() {
-                            candle::bail!("图内读整段要求 cap == 容量，cap={cap}")
-                        }
-                        (kf.clone(), vf.clone())
-                    }
+                    Some(cap) => cache.narrow(cap)?,
                     None => cache.narrow(ctx.offset + l)?,
                 };
                 (
@@ -807,14 +802,14 @@ impl GatedDeltaNetWeights {
         let b = self.in_proj_b.forward(hidden_states)?;
         let a = self.in_proj_a.forward(hidden_states)?;
 
-        let use_precomputed_states = self.conv_state.is_some() && seq_len == 1;
+        let use_precomputed_states = self.conv_state.is_some();
 
         stage!("gdn.conv");
         let t_conv = Instant::now();
         let mixed_qkv = if use_precomputed_states {
             let conv_state = self.conv_state.clone().unwrap();
             let conv_state_data = Tensor::cat(&[&conv_state, &mixed_qkv], 2)?;
-            let next = conv_state_data.narrow(2, 1, self.conv_kernel_size - 1)?;
+            let next = conv_state_data.narrow(2, seq_len, self.conv_kernel_size - 1)?;
             // 图内不能"算完换张量"：换了就等于把状态丢在已被回收的显存里
             store_state(self.conv_storage.as_ref(), &mut self.conv_state, &next)?;
             let out = depthwise_conv1d(&conv_state_data, &self.conv1d_weight, 0)?;
@@ -859,7 +854,7 @@ impl GatedDeltaNetWeights {
         let repeat_n = self.num_v_heads / self.num_k_heads;
         // 与 llama.cpp qwen35.cpp:452-453 的 ggml_repeat_4d 对齐：v_head h 用 k_head
         // h % num_k_heads（整块平铺），不是 h / repeat_n（逐头交错）。两者只在
-        // num_v_heads != num_k_heads 时不同：0.8B/4B 相等（恒等），27B 是 48 vs 16。
+        // num_v_heads != num_k_heads 时不同：0.8B/4B 相等（恒等），9B 是 32 vs 16。
         let q = tile_heads(&q, repeat_n, 2)?;
         let k = tile_heads(&k, repeat_n, 2)?;
 
@@ -968,20 +963,7 @@ fn depthwise_conv1d(x: &Tensor, weight: &Tensor, padding: usize) -> Result<Tenso
     Ok(acc)
 }
 
-/// 把 dim 上的 n 个头平铺成 repeats*n 个：第 h 个输出头取第 h % n 个输入头。
-fn tile_heads(t: &Tensor, repeats: usize, dim: usize) -> Result<Tensor> {
-    if repeats == 1 {
-        return Ok(t.clone());
-    }
-    let mut dims = t.dims().to_vec();
-    dims[dim] *= repeats;
-    let final_dims = dims.clone();
-    let t = t.unsqueeze(dim)?;
-    let mut expand_dims = t.dims().to_vec();
-    expand_dims[dim] = repeats;
-    let expanded = t.expand(expand_dims.as_slice())?;
-    expanded.reshape(final_dims.as_slice())
-}
+use super::tile_heads;
 
 #[derive(Debug, Clone)]
 enum TokenMixer {
@@ -1262,8 +1244,52 @@ fn store_state(storage: Option<&StateBuf>, slot: &mut Option<Tensor>, src: &Tens
 }
 
 #[derive(Debug, Clone)]
+enum TokenRows {
+    Dense(Embedding),
+    Packed {
+        bytes: Arc<[u8]>,
+        dtype: candle::quantized::GgmlDType,
+        width: usize,
+        stride: usize,
+    },
+}
+
+impl TokenRows {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(e) => e.forward(input),
+            Self::Packed {
+                bytes,
+                dtype,
+                width,
+                stride,
+            } => {
+                let (b, l) = input.dims2()?;
+                let mut buf = Vec::with_capacity(b * l * stride);
+                for id in input.flatten_all()?.to_vec1::<u32>()? {
+                    let row = id as usize;
+                    if row >= bytes.len() / stride {
+                        candle::bail!("embedding id {id} out of range")
+                    }
+                    buf.extend_from_slice(&bytes[row * stride..(row + 1) * stride]);
+                }
+                candle::quantized::ggml_file::qtensor_from_ggml(
+                    *dtype,
+                    &buf,
+                    vec![b * l, *width],
+                    &Device::Cpu,
+                )?
+                .dequantize(&Device::Cpu)?
+                .reshape((b, l, *width))?
+                .to_device(input.device())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ModelWeights {
-    embed_tokens: Embedding,
+    embed_tokens: TokenRows,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     lm_head: QMatMul,
@@ -1272,10 +1298,13 @@ pub struct ModelWeights {
     /// (num_kv_heads, head_dim)：所有全注意力层一致，用于每步构造一份写入索引
     kv_shape: (usize, usize),
     /// 固定 KV 缓冲的容量（图内读整段时用，等于 FixedKvCache::max_seq）
+    max_positions: usize,
     kv_cap: usize,
     /// 首次用时懒捕获的 decode 步图（Q35_CUDA_GRAPH=1 才启用）
+    #[cfg(feature = "cuda")]
     graph: Option<Arc<DecodeGraph>>,
     /// 图内常量（捕获前建好），未走图时为 None
+    saved_gdn: Option<Vec<(Option<Tensor>, Option<Tensor>)>>,
     graph_consts: Option<GraphConsts>,
     /// logits 的持久缓冲：图内写、replay 后读（AUTO_FREE 会回收图内分配的 logits）
     logits_buf: Option<StateBuf>,
@@ -1294,51 +1323,44 @@ impl ModelWeights {
         device: &Device,
     ) -> Result<Self> {
         let mut gg = Gguf::new(ct, reader, device.clone());
-        let md_get = |s: &str| match gg.metadata().get(s) {
-            Some(v) => Ok(v),
-            None => {
-                let s35 = s.replace("qwen3.", "qwen35.");
-                match gg.metadata().get(&s35) {
-                    Some(v) => Ok(v),
-                    None => candle::bail!("cannot find {s} or {s35} in metadata"),
-                }
-            }
+        let md_get = |key: &str| {
+            gg.metadata()
+                .get(key)
+                .ok_or_else(|| candle::Error::Msg(format!("missing metadata: {key}")))
         };
 
-        let num_attention_heads = md_get("qwen3.attention.head_count")?.to_u32()? as usize;
-        let num_kv_heads = md_get("qwen3.attention.head_count_kv")?.to_u32()? as usize;
-        let key_length = md_get("qwen3.attention.key_length")?.to_u32()? as usize;
+        let num_attention_heads = md_get("qwen35.attention.head_count")?.to_u32()? as usize;
+        let num_kv_heads = md_get("qwen35.attention.head_count_kv")?.to_u32()? as usize;
+        let key_length = md_get("qwen35.attention.key_length")?.to_u32()? as usize;
 
         let head_dim = key_length;
-        // block_count 把 MTP（multi-token prediction）头也算成一层：Qwen3.8-27B 报 65，
-        // 但 blk.64 只有 attn_* + nextn.*，真正的 transformer 层是 0..63。
-        // 少减这一层会在最后一步去找 blk.64.attn_qkv.weight 然后报 "cannot find tensor info"。
-        let block_count = md_get("qwen3.block_count")?.to_u32()? as usize;
-        let mtp_layers = md_get("qwen3.nextn_predict_layers")
+        // Exclude any auxiliary prediction layers.
+        let block_count = md_get("qwen35.block_count")?.to_u32()? as usize;
+        let mtp_layers = md_get("qwen35.nextn_predict_layers")
             .and_then(|v| v.to_u32())
             .unwrap_or(0) as usize;
         let num_layers = block_count.saturating_sub(mtp_layers);
-        let hidden_size = md_get("qwen3.embedding_length")?.to_u32()? as usize;
-        let max_position_embeddings = md_get("qwen3.context_length")?.to_u32()? as usize;
-        let rms_norm_eps = md_get("qwen3.attention.layer_norm_rms_epsilon")?.to_f32()? as f64;
-        let rope_freq_base = md_get("qwen3.rope.freq_base")?.to_f32()? as f64;
-        // Qwen3.5 用部分旋转：head_dim=256 但只转前 rope_dim 维（27B/0.8B 都是 64，
+        let hidden_size = md_get("qwen35.embedding_length")?.to_u32()? as usize;
+        let max_position_embeddings = md_get("qwen35.context_length")?.to_u32()? as usize;
+        let rms_norm_eps = md_get("qwen35.attention.layer_norm_rms_epsilon")?.to_f32()? as f64;
+        let rope_freq_base = md_get("qwen35.rope.freq_base")?.to_f32()? as f64;
+        // Qwen3.5 用部分旋转：head_dim=256 但只转前 rope_dim 维（0.8B 与 9B 都是 64，
         // GGUF 键 rope.dimension_count）。rope.dimension_sections=[11,11,10] 只用于
         // 选择位置来源（t/h/w），纯文本时三个位置相同，等价于标准 64 维旋转。
-        let rope_dim = md_get("qwen3.rope.dimension_count")
+        let rope_dim = md_get("qwen35.rope.dimension_count")
             .and_then(|v| v.to_u32())
             .map(|v| v as usize)
             .unwrap_or(head_dim);
 
-        let full_attention_interval = md_get("qwen3.full_attention_interval")?.to_u32()? as usize;
+        let full_attention_interval = md_get("qwen35.full_attention_interval")?.to_u32()? as usize;
 
         // Linear attention specifics
-        let linear_num_key_heads = md_get("qwen3.ssm.group_count")?.to_u32()? as usize;
-        let ssm_inner_size = md_get("qwen3.ssm.inner_size")?.to_u32()? as usize;
-        let linear_key_head_dim = md_get("qwen3.ssm.state_size")?.to_u32()? as usize;
+        let linear_num_key_heads = md_get("qwen35.ssm.group_count")?.to_u32()? as usize;
+        let ssm_inner_size = md_get("qwen35.ssm.inner_size")?.to_u32()? as usize;
+        let linear_key_head_dim = md_get("qwen35.ssm.state_size")?.to_u32()? as usize;
         let linear_value_head_dim = linear_key_head_dim;
         let linear_num_value_heads = ssm_inner_size / linear_value_head_dim;
-        let linear_conv_kernel_dim = md_get("qwen3.ssm.conv_kernel")?.to_u32()? as usize;
+        let linear_conv_kernel_dim = md_get("qwen35.ssm.conv_kernel")?.to_u32()? as usize;
 
         let dtype = match gg.metadata().get("general.dtype") {
             Some(v) => match v.to_u32() {
@@ -1357,20 +1379,37 @@ impl ModelWeights {
             .unwrap_or(4096)
             .min(max_position_embeddings);
 
-        // 词表嵌入按 F32 存要 vocab × hidden × 4 字节：0.8B 上是 1.0 GB，
-        // 27B（248320 × 5120）上是 5.1 GB —— 后者直接把 16 GB 卡吃穿。
-        // Q35_EMBED_DTYPE=f16 让它只占一半，查表后补一次 to_dtype 转回 F32，
-        // 下游所有计算精度不变，只损失一次查表的舍入。
         let embed_dtype = match std::env::var("Q35_EMBED_DTYPE").as_deref() {
             Ok("f16") | Ok("F16") => DType::F16,
             Ok("bf16") | Ok("BF16") => DType::BF16,
             _ => DType::F32,
         };
-        let embed_tensor = gg.tensor("token_embd.weight")?;
-        let embed_tokens = Embedding::new(
-            embed_tensor.dequantize(device)?.to_dtype(embed_dtype)?,
-            hidden_size,
-        );
+        let embed_tokens = if std::env::var("Q35_EMBED_DTYPE").as_deref() == Ok("packed") {
+            if graph_enabled() && device.is_cuda() {
+                candle::bail!("packed embedding requires eager decode")
+            }
+            let t = gg
+                .ct
+                .tensor(&mut gg.reader, "token_embd.weight", &Device::Cpu)?;
+            let (rows, width) = t.shape().dims2()?;
+            if width != hidden_size || width % t.dtype().block_size() != 0 || rows == 0 {
+                candle::bail!("invalid packed embedding shape")
+            }
+            let bytes: Arc<[u8]> = t.data()?.as_ref().into();
+            TokenRows::Packed {
+                stride: bytes.len() / rows,
+                bytes,
+                dtype: t.dtype(),
+                width,
+            }
+        } else {
+            TokenRows::Dense(Embedding::new(
+                gg.tensor("token_embd.weight")?
+                    .dequantize(device)?
+                    .to_dtype(embed_dtype)?,
+                hidden_size,
+            ))
+        };
 
         // 激活流统一 F32：KV 缓冲、conv/recurrent 状态的 dtype 都跟着它走。
         // 与嵌入的存储精度解耦，嵌入存半精度时由 forward_inner 补一次转换。
@@ -1431,13 +1470,24 @@ impl ModelWeights {
             lm_head,
             device: device.clone(),
             kv_shape: (num_kv_heads, head_dim),
+            max_positions: max_position_embeddings,
             kv_cap,
+            #[cfg(feature = "cuda")]
             graph: None,
+            saved_gdn: None,
             graph_consts: None,
             logits_buf: None,
             vocab_size,
             dtype,
         })
+    }
+
+    pub fn input_limit(&self) -> usize {
+        if self.layers.iter().any(|l| l.uses_fixed_kv()) {
+            self.kv_cap
+        } else {
+            self.max_positions
+        }
     }
 
     fn causal_mask(&self, b: usize, tgt: usize, offset: usize) -> Result<Tensor> {
@@ -1474,7 +1524,11 @@ impl ModelWeights {
             && self.layers.iter().any(|l| l.uses_fixed_kv())
         {
             let snap = self.snapshot_gdn_states()?;
-            let want = self.forward_bucketed(input, &pos_t, self.kv_cap)?;
+            let cap = self
+                .graph_consts
+                .as_ref()
+                .map_or(self.kv_cap, |c| c.mask_idx.elem_count());
+            let want = self.forward_bucketed(input, &pos_t, cap)?;
             let c = want
                 .argmax(D::Minus1)?
                 .to_dtype(DType::U32)?
@@ -1553,10 +1607,12 @@ impl ModelWeights {
     /// 捕获那一次会真跑前向（会推进 GDN 循环状态、写一行 KV），因此：
     /// - 捕获前快照 GDN 状态，捕获后恢复；
     /// - KV 那行是原地写，随后的真实 replay 会把它覆盖成正确值。
+    #[cfg(feature = "cuda")]
     pub fn forward_graph(&mut self, token: u32, offset: usize) -> Result<Tensor> {
         self.forward_graph_inner(token, offset).map_err(stage_err)
     }
 
+    #[cfg(feature = "cuda")]
     fn forward_graph_inner(&mut self, token: u32, offset: usize) -> Result<Tensor> {
         if offset >= self.kv_cap {
             candle::bail!(
@@ -1564,9 +1620,21 @@ impl ModelWeights {
                 self.kv_cap
             )
         }
+        // Keep one live graph. Grow monotonically to avoid recapture on every turn.
+        let cap = if std::env::var("Q35_BUCKETS").as_deref() == Ok("1") {
+            (offset + 1).max(512).next_power_of_two().min(self.kv_cap)
+        } else {
+            self.kv_cap
+        };
+        if self
+            .graph_consts
+            .as_ref()
+            .is_some_and(|c| c.mask_idx.elem_count() < cap)
+        {
+            self.graph = None;
+        }
         if self.graph.is_none() {
             let dev = self.device.clone();
-            let cap = self.kv_cap;
             // 捕获前必须先用 eager 跑一次同形状的 decode 步。
             // 原因（实测）：candle 的 per-device workspace、量化 matmul 的 scratch 缓冲
             // 都在「第一次遇到某种形状」时分配、并把旧缓冲释放掉，而**捕获期内释放显存是
@@ -1764,7 +1832,18 @@ impl ModelWeights {
         self.lm_head.forward(&last_hidden)?.squeeze(1)
     }
 
+    pub(super) fn checkpoint(&mut self) -> Result<()> {
+        self.saved_gdn = Some(self.snapshot_gdn_states()?);
+        Ok(())
+    }
+    pub(super) fn rewind(&mut self) -> Result<()> {
+        let Some(snap) = self.saved_gdn.take() else {
+            candle::bail!("missing GDN checkpoint")
+        };
+        self.restore_gdn_states(&snap)
+    }
     pub fn clear_kv_cache(&mut self) {
+        self.saved_gdn = None;
         for layer in &mut self.layers {
             layer.clear_kv_cache();
         }
@@ -1792,7 +1871,7 @@ mod dw_tests {
     }
 
     /// tile_heads 必须等价于 ggml_repeat_4d：输出头 h 取输入头 h % n。
-    /// 27B 就是靠这条（48 个 v head 对 16 个 k head），写成 repeat_interleave 会乱码。
+    /// 测试 48 个 v head 对 16 个 k head，写成 repeat_interleave 会乱码。
     #[test]
     fn test_tile_heads_matches_ggml_repeat() -> Result<()> {
         let dev = Device::Cpu;

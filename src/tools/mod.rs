@@ -15,7 +15,7 @@
 //! <tool_call>{"name": "read_file", "arguments": {"path": "/path/to/file.txt"}}</tool_call>
 //! ```
 //!
-//! 该格式在 system prompt 中告知模型，模型（特别是 Qwen3-instruct）对该格式有良好的指令遵循能力。
+//! 该格式在 system prompt 中告知模型，模型对该格式有良好的指令遵循能力。
 
 mod file_read;
 mod parse;

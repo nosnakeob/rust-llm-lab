@@ -54,6 +54,19 @@ impl Sampler {
                 Ok(pick_all(&probs, &mut self.rng))
             }
             Strategy::TopP { temperature, p } => {
+                if std::env::var("Q35_GPU_TOPP").as_deref() == Ok("1")
+                    && logits.device().is_cuda()
+                    && p > 0.
+                    && p < 1.
+                {
+                    let dist = candle_nn::ops::softmax_last_dim(
+                        &(&logits.to_dtype(DType::F32)? / temperature)?,
+                    )?;
+                    if let Some(top) = block_nucleus(&dist, p)? {
+                        return Ok(weighted_pick_top(&top, &mut self.rng));
+                    }
+                    return Ok(pick_nucleus(&dist.to_vec1()?, p, &mut self.rng));
+                }
                 let probs = self.probs(logits, temperature)?;
                 Ok(pick_nucleus(&probs, p, &mut self.rng))
             }
@@ -66,6 +79,41 @@ impl Sampler {
         let scaled = (&logits / temperature)?;
         candle_nn::ops::softmax_last_dim(&scaled)?.to_vec1::<f32>()
     }
+}
+
+// Read one winner per block. The largest omitted probability certifies
+// that no missing candidate can enter the nucleus. Ties fall back to CPU.
+fn block_nucleus(dist: &Tensor, p: f64) -> Result<Option<Vec<(u32, f32)>>> {
+    const W: usize = 128;
+    if dist.elem_count() % W != 0 {
+        return Ok(None);
+    }
+    let blocks = dist.reshape(((), W))?;
+    let ids = blocks.argmax_keepdim(1)?;
+    let vals = blocks.gather(&ids, 1)?;
+    let rest = blocks
+        .scatter(&ids, &vals.zeros_like()?, 1)?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    let mut top: Vec<_> = ids
+        .flatten_all()?
+        .to_vec1::<u32>()?
+        .into_iter()
+        .zip(vals.flatten_all()?.to_vec1::<f32>()?)
+        .enumerate()
+        .map(|(b, (i, v))| ((b * W) as u32 + i, v))
+        .collect();
+    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let k = nucleus_len(&top, p);
+    if k == 0
+        || top[k - 1].1 <= rest
+        || top[..k].iter().map(|t| t.1 as f64).sum::<f64>() < p
+        || top.windows(2).take(k).any(|w| w[0].1 == w[1].1)
+    {
+        return Ok(None);
+    }
+    top.truncate(k);
+    Ok(Some(top))
 }
 
 /// top-p 保留集合 + 加权抽一个。
@@ -311,4 +359,38 @@ mod tests {
             vec![1, 3, 2, 0]
         );
     }
+}
+
+#[test]
+fn block_winners_must_cover_exact_nucleus() -> Result<()> {
+    let mut v = vec![0f32; 256];
+    v[0] = 0.75;
+    v[128] = 0.1875;
+    v[1] = 0.0625;
+    let dist = Tensor::new(v.as_slice(), &candle::Device::Cpu)?;
+    assert_eq!(
+        block_nucleus(&dist, 0.90)?,
+        Some(vec![(0, 0.75), (128, 0.1875)])
+    );
+    v.swap(1, 128);
+    let dist = Tensor::new(v.as_slice(), &candle::Device::Cpu)?;
+    assert_eq!(block_nucleus(&dist, 0.90)?, None);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn device_nucleus_agrees_with_host() -> Result<()> {
+    let dev = candle::Device::cuda_if_available(0)?;
+    if !dev.is_cuda() {
+        return Ok(());
+    }
+    let mut values = vec![0f32; 248320];
+    for (i, v) in [(100, 0.5), (131, 0.25), (1024, 0.125), (73, 0.125)] {
+        values[i] = v;
+    }
+    let t = Tensor::new(values.as_slice(), &dev)?;
+    assert_eq!(block_nucleus(&t, 0.7)?, Some(vec![(100, 0.5), (131, 0.25)]));
+    assert!(block_nucleus(&t, 0.85)?.is_none());
+    Ok(())
 }

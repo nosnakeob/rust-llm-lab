@@ -14,7 +14,13 @@ use std::io::Write;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter("candle_llm_chat=info")
+        .with_env_filter(
+            if std::env::args().nth(1).as_deref() == Some("--interactive") {
+                "warn"
+            } else {
+                "candle_llm_chat=info"
+            },
+        )
         .init();
 
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -25,13 +31,43 @@ async fn main() -> Result<()> {
     };
 
     // 默认模型是 models.toml 里 [qwen3_5] 下 default = true 的那个；
-    // 设 GEN_MODEL=<registry 键> 可指定，例如 GEN_MODEL=qwen3_5.38_27b_q2k
+    // 设 GEN_MODEL=<registry 键> 可指定，例如 GEN_MODEL=qwen3_5.38_9b_abl25_q4
     let mut pipe = match std::env::var("GEN_MODEL") {
         Ok(id) if !id.trim().is_empty() => ChatPipeline::with_default_config(&id).await?,
         _ => ChatPipeline::default().await?,
     };
 
-    let stream = pipe.chat(&prompt);
+    if prompt == "--interactive" {
+        let mut line = String::new();
+        loop {
+            print!("\nYou> ");
+            std::io::stdout().flush()?;
+            line.clear();
+            if std::io::stdin().read_line(&mut line)? == 0 {
+                break;
+            }
+            match line.trim() {
+                "/exit" | "/quit" => break,
+                "/clear" => {
+                    pipe.clear_history()?;
+                    continue;
+                }
+                "" => continue,
+                text => {
+                    if let Err(e) = respond(&mut pipe, text).await {
+                        eprintln!("{e}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    } else {
+        respond(&mut pipe, &prompt).await
+    }
+}
+
+async fn respond(pipe: &mut ChatPipeline, prompt: &str) -> Result<()> {
+    let stream = pipe.chat(prompt);
     pin_mut!(stream);
 
     let mut out = std::io::stdout();

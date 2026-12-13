@@ -1,130 +1,87 @@
-use crate::model::hub::{HubInfo, HubInfoRaw, ModelArch};
-use anyhow::{Error, Result};
-use config::Config;
+use crate::model::hub::{HubInfo, HubInfoRaw};
+use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::str::FromStr;
 
-/// models.toml 的原始结构：按架构名分组的模型表
-///
-/// 用 flatten 把所有 `[<架构>.<变体>]` 收进一张表，加新架构时
-/// 只需在 ModelArch 里加一个枚举值，这里不用改。
-#[derive(Debug, Deserialize)]
-pub struct ModelRegistryRaw {
-    #[serde(flatten)]
-    pub models: HashMap<String, HashMap<String, HubInfoRaw>>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    qwen3_5: HashMap<String, HubInfoRaw>,
 }
 
-/// 模型注册表：架构 -> (变体名 -> 配置)
 #[derive(Debug)]
 pub struct ModelRegistry {
-    models: HashMap<ModelArch, HashMap<String, HubInfo>>,
+    models: HashMap<String, HubInfo>,
+    default: String,
 }
 
 impl ModelRegistry {
     pub fn new() -> Result<Self> {
-        let raw: ModelRegistryRaw = Config::builder()
+        let raw: Catalog = config::Config::builder()
             .add_source(config::File::with_name("models.toml"))
             .build()?
-            .try_deserialize()
-            .map_err(Error::from)?;
-
-        let mut models = HashMap::with_capacity(raw.models.len());
-        for (arch_str, entries) in raw.models {
-            // 未知架构直接报错，避免配置写错时被静默忽略
-            let arch = ModelArch::from_str(&arch_str)
-                .map_err(|_| anyhow!("models.toml 里有不认识的架构名: {arch_str}"))?;
-            let entries = entries
-                .into_iter()
-                .map(|(name, raw)| (name, HubInfo::from(raw)))
-                .collect();
-            models.insert(arch, entries);
-        }
-
-        Ok(Self { models })
+            .try_deserialize()?;
+        Self::from_catalog(raw)
     }
 
-    /// 获取模型配置
-    ///
-    /// - `"qwen3_5.9b_q4"`：取指定变体
-    /// - `"qwen3_5"`：取该架构下 `default = true` 的变体
-    pub fn get(&self, model_id: &str) -> Result<&HubInfo> {
-        let (arch_str, variant) = match model_id.split_once('.') {
-            Some((arch, variant)) => (arch, Some(variant)),
-            None => (model_id, None),
+    fn from_catalog(raw: Catalog) -> Result<Self> {
+        let mut defaults = raw.qwen3_5.iter().filter(|(_, m)| m.default);
+        let Some((name, _)) = defaults.next() else {
+            bail!("missing default model")
         };
-
-        let arch =
-            ModelArch::from_str(arch_str).map_err(|_| anyhow!("不认识的架构名: {arch_str}"))?;
-        let models = self
-            .models
-            .get(&arch)
-            .ok_or_else(|| anyhow!("架构 '{arch_str}' 未在 models.toml 中配置"))?;
-
-        match variant {
-            Some(variant) => models
-                .get(variant)
-                .ok_or_else(|| anyhow!("模型变体 '{variant}' 不存在")),
-            None => models
-                .values()
-                .find(|config| config.default)
-                .ok_or_else(|| anyhow!("架构 '{arch_str}' 没有 default = true 的模型")),
+        if defaults.next().is_some() {
+            bail!("multiple default models")
         }
+        let default = name.clone();
+        let models = raw
+            .qwen3_5
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect();
+        Ok(Self { models, default })
+    }
+
+    pub fn get(&self, id: &str) -> Result<&HubInfo> {
+        let name = if id == "qwen3_5" {
+            &self.default
+        } else {
+            id.strip_prefix("qwen3_5.")
+                .ok_or_else(|| anyhow!("unknown model: {id}"))?
+        };
+        self.models
+            .get(name)
+            .ok_or_else(|| anyhow!("unknown model: {id}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn test_get_model() -> Result<()> {
-        let registry = ModelRegistry::new()?;
-
-        // 指定变体
-        let model = registry.get("qwen3_5.4b_q4")?;
-        assert_eq!(model.model_repo, "unsloth/Qwen3.5-4B-GGUF");
-
-        // 基础模型
-        let model = registry.get("qwen3_5.9b_q4")?;
-        assert_eq!(model.model_repo, "unsloth/Qwen3.5-9B-GGUF");
-
-        // 只给架构名：取 default
-        let default_qwen3 = registry.get("qwen3_5")?;
-        assert_eq!(default_qwen3.model_repo, "unsloth/Qwen3.5-4B-GGUF");
-        assert!(default_qwen3.default);
-
-        // 不存在的架构和变体均报错
-        assert!(registry.get("unknown").is_err());
-        assert!(registry.get("qwen3_5.NonExistent").is_err());
-
+    fn current_models_only() -> Result<()> {
+        let r = ModelRegistry::new()?;
+        assert_eq!(r.get("qwen3_5")?.model_file, "Qwen3.5-4B-Q4_K_M.gguf");
+        for variant in ["0_8b_q4", "2b_q4", "4b_q4", "9b_q4", "38_9b_abl25_q4"] {
+            let m = r.get(&format!("qwen3_5.{variant}"))?;
+            assert!(m.model_file.ends_with(".gguf"));
+            assert_ne!(m.tokenizer_repo, m.model_repo);
+        }
+        for id in [
+            "qwen3",
+            "qwen3_moe.32b_q4",
+            "qwen3_vl.2b_base",
+            "qwen3_5.38_27b_q2k",
+            "qwen3_5.missing",
+        ] {
+            assert!(r.get(id).is_err());
+        }
         Ok(())
     }
-
-    /// tokenizer_repo 省略时回退到 model_repo；显式指定时不被覆盖
     #[test]
-    fn test_tokenizer_repo_resolution() -> Result<()> {
-        let registry = ModelRegistry::new()?;
-
-        // 基础模型：没有单独 tokenizer，等于自身
-        assert_eq!(
-            registry.get("qwen3_5.9b_q4")?.tokenizer_repo,
-            "unsloth/Qwen3.5-9B-GGUF"
-        );
-
-        // GGUF 量化：tokenizer 来自非 GGUF 仓库（显式配置）
-        assert_eq!(registry.get("qwen3_5.9b_q4")?.tokenizer_repo, "unsloth/Qwen3.5-9B-GGUF");
-        assert_eq!(
-            registry.get("qwen3_5.4b_q4")?.tokenizer_repo,
-            "unsloth/Qwen3.5-4B-GGUF"
-        );
-
-        // GGUF 仓库自带 tokenizer：回退为自身
-        assert_eq!(
-            registry.get("qwen3_5.4b_q4")?.tokenizer_repo,
-            "unsloth/Qwen3.5-4B-GGUF"
-        );
-
-        Ok(())
+    fn reject_ambiguous_defaults() {
+        for flag in [false, true] {
+            let v = serde_json::json!({"qwen3_5":{"a":{"model_repo":"a","default":flag},"b":{"model_repo":"b","default":flag}}});
+            assert!(ModelRegistry::from_catalog(serde_json::from_value(v).unwrap()).is_err());
+        }
     }
 }

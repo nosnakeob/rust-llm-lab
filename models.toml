@@ -1,65 +1,29 @@
-# 模型配置文件
-#
-# 键名格式：<架构>.<变体>，例如 [qwen3_5.9b_q4] / [qwen3_vl.2b_base]
-# 用 "qwen3_5" 这种只给架构名的写法时，取该架构下 default = true 的条目。
-#
-# 字段：
-#   model_repo     HuggingFace 仓库
-#   model_file     权重文件名（默认 model.safetensors；GGUF 必填）
-#   tokenizer_repo tokenizer 所在仓库，省略时等于 model_repo。
-#                  只有 GGUF 量化仓库里没有 tokenizer 时才需要显式指定。
-#   default        只给架构名时是否选用此条目
-
-# ── Qwen3-VL 系列 ───────────────────────────────────────────────────────────
-# 架构: Qwen3VL  (src/model/qwen3_vl.rs)
-# 支持: 图文多模态对话
-[qwen3_vl]
-
-[qwen3_vl.2b_base]
-model_repo = "Qwen/Qwen3-VL-2B-Instruct"
-default = true
-
-# ── Qwen3 MoE 系列 ─────────────────────────────────────────────────────────
-# 架构: quantized_qwen3_moe  (candle quantized_qwen3_moe.rs)
-# 支持: GGUF 量化版 MoE
-[qwen3_moe]
-
-[qwen3_moe.32b_q4]
-model_repo = "bartowski/Qwen_Qwen3-32B-A3B-Instruct-2507-GGUF"
-model_file = "Qwen_Qwen3-32B-A3B-Instruct-2507-Q4_K_M.gguf"
-tokenizer_repo = "Qwen/Qwen3-32B-A3B-Instruct-2507"
-
-# ── Qwen3.5 系列 ──────────────────────────────────────────────────────────
-# 架构: qwen3_5 / quantized_qwen3_5  (Gated DeltaNet + Gated Attention)
-# 支持: GGUF 量化版，2026年2月发布，混合线性注意力架构
+# Rust 小模型实验室。默认运行 4B，模型 ID 为 qwen3_5.<变体>。
 [qwen3_5]
 
 [qwen3_5.4b_q4]
 model_repo = "unsloth/Qwen3.5-4B-GGUF"
 model_file = "Qwen3.5-4B-Q4_K_M.gguf"
+tokenizer_repo = "Qwen/Qwen3.5-4B"
 default = true
 
 [qwen3_5.9b_q4]
 model_repo = "unsloth/Qwen3.5-9B-GGUF"
 model_file = "Qwen3.5-9B-Q4_K_M.gguf"
+tokenizer_repo = "Qwen/Qwen3.5-9B"
+
+[qwen3_5.2b_q4]
+model_repo = "unsloth/Qwen3.5-2B-GGUF"
+model_file = "Qwen3.5-2B-Q4_K_M.gguf"
+tokenizer_repo = "Qwen/Qwen3.5-2B"
 
 [qwen3_5.0_8b_q4]
 model_repo = "unsloth/Qwen3.5-0.8B-GGUF"
 model_file = "Qwen3.5-0.8B-Q4_K_M.gguf"
 tokenizer_repo = "Qwen/Qwen3.5-0.8B"
 
-# ── Qwen3.8 系列（2026-08 发布，当前最新）────────────────────────────────
-# 与 Qwen3.5 共用同一套 GGUF 架构：general.architecture = qwen35，
-# 元数据键名一字不差（ssm.* / full_attention_interval / rope.dimension_count…），
-# 差别只有规模（65 层 / hidden 5120 / 48 个 v head）和多出来的 MTP 头
-# （nextn.* 张量，本项目不使用，加载时忽略）。
-# 注意 candle 只认 Q2_K~Q6_K / Q4_0 / Q4_1 / Q5_* / Q8_0。
-# unsloth 的 "UD"（Unsloth Dynamic）动态量化大量混用 IQ1_S/IQ2_S/IQ3_XXS/IQ4_XS，
-# 实测 Qwen3.8-27B-UD-Q2_K_XL 的 866 个张量里 IQ 系占 339 个，candle 直接
-# 报 "unknown dtype for tensor 21" → UD 变体一律不可用。
-# 要跑 27B 得用纯 K-quant 权重：bartowski/Qwen3.8-27B-GGUF 的 Q2_K
-# 只含 F32/Q2_K/Q3_K/Q4_K/Q5_K/Q4_0，可加载。
-[qwen3_5.38_27b_q2k]
-model_repo = "bartowski/Qwen3.8-27B-GGUF"
-model_file = "Qwen3.8-27B-Q2_K.gguf"
-tokenizer_repo = "Qwen/Qwen3.8-27B"
+# Community distillation, GGUF architecture qwen35.
+[qwen3_5.38_9b_abl25_q4]
+model_repo = "MegaPanchamZ/Qwen3.8-9B-abliterated-25-GGUF"
+model_file = "Qwen3.8-9B-abliterated-25.Q4_K_M.gguf"
+tokenizer_repo = "MegaPanchamZ/Qwen3.8-9B-abliterated-25"

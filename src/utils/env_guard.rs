@@ -100,7 +100,7 @@ mod tests {
         // 注意：hf 客户端是进程级单例，若此前已构建过则本 guard 不生效
         let repo = hf_hub::HFClient::new()
             .expect("构建 HFClient 失败")
-            .model("Qwen", "Qwen3-4B-Instruct-2507");
+            .model("Qwen", "Qwen3.5-0.8B");
 
         let result = repo.download_file().filename("config.json").send().await;
 

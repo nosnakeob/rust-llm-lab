@@ -52,3 +52,55 @@ mod tests {
         Ok(())
     }
 }
+
+#[tokio::test]
+#[ignore = "requires cached GGUF weights"]
+async fn compare_prefix_logits() -> anyhow::Result<()> {
+    use candle::{D, Device, Tensor};
+    use candle_llm_chat::model::{config::ModelLoader, registry::ModelRegistry};
+    // Isolated test process: use the same reference matmul for all prefill
+    // shapes. CHECK_FAST_QUANT=1 also measures shape-sensitive CUDA kernels.
+    #[cfg(feature = "cuda")]
+    if std::env::var_os("CHECK_FAST_QUANT").is_none() {
+        candle::quantized::cuda::set_force_dmmv(true);
+    }
+    let device = Device::cuda_if_available(0)?;
+    let reg = ModelRegistry::new()?;
+    let key = std::env::var("GEN_MODEL").unwrap_or_else(|_| "qwen3_5.0_8b_q4".to_owned());
+    let info = reg.get(&key)?;
+    let (mut model, _) = ModelLoader::load(info, &device).await?;
+    let x = Tensor::new(&[[42u32, 113, 201, 288, 512, 634, 721, 819]], &device)?;
+    let full = model.forward(&x, 0)?.flatten_all()?.copy()?;
+    model.reset_kv_cache()?;
+    model.forward(&x.narrow(1, 0, 5)?, 0)?;
+    model.save_prefix()?;
+    model.forward(&x.narrow(1, 0, 2)?, 5)?;
+    model.restore_prefix()?;
+    let split = model.forward(&x.narrow(1, 5, 3)?, 5)?.flatten_all()?;
+    model.reset_kv_cache()?;
+    model.forward(&x.narrow(1, 0, 5)?, 0)?;
+    let direct = model.forward(&x.narrow(1, 5, 3)?, 5)?.flatten_all()?;
+    let restore_diff = (&direct - &split)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    println!("restore_diff={restore_diff}");
+    assert!(restore_diff < 1e-5);
+    let diff = (&full - &split)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    let top = |t: &Tensor| -> candle::Result<_> {
+        let values = t.to_vec1::<f32>()?;
+        let mut ids = (0..values.len()).collect::<Vec<_>>();
+        ids.select_nth_unstable_by(10, |&a, &b| values[b].total_cmp(&values[a]));
+        ids.truncate(10);
+        ids.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
+        Ok(ids)
+    };
+    println!(
+        "{key} max_abs={diff} full={:?} split={:?}",
+        top(&full)?,
+        top(&split)?
+    );
+    assert_eq!(
+        full.argmax(D::Minus1)?.to_scalar::<u32>()?,
+        split.argmax(D::Minus1)?.to_scalar::<u32>()?
+    );
+    assert!(diff.is_finite() && diff < 0.05);
+    Ok(())
+}

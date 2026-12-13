@@ -4,21 +4,17 @@ version = "0.5.1"
 edition = "2024"
 
 [features]
-ffmpeg = []
+default = ["cuda"]
+cuda = ["candle-transformers/cuda"]
+flash-attn = ["cuda", "candle-transformers/flash-attn"]
 
 [dependencies]
 anyhow = "1.0"
-tokio = "1.52"
-# intel-mkl-src = { version = "0.8", features = ["mkl-static-lp64-iomp"] }
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }
 
 candle = { package = "candle-core", version = "0.11" }
 candle-nn = "0.11"
-# feat mkl STATUS_DLL_NOT_FOUND
-candle-transformers = { version = "0.11", features = [
-    "cuda",
-    "flash-attn",
-] }
-candle-examples = "0.11"
+candle-transformers = "0.11"
 
 # hf-hub 1.0 API 重写（HFClient/HFRepository），tokio 异步为默认路径，不再有 tokio feature
 hf-hub = "1.0"
@@ -40,15 +36,19 @@ serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_default_utils = { version = "0.3", features = ["inline"] }
 derive-new = "0.7"
-strum = { version = "0.28", features = ["derive"] }
 # minijinja 3 去掉了 loader feature；serde feature 才提供 value::Serde 包装（自定义结构体转模板值必需）
 minijinja = { version = "3.0", features = ["serde"] }
 minijinja-contrib = { version = "3.0", features = ["pycompat"] }
 regex = "1.12"
 # 与 hf-hub 1.0 共用同一代 reqwest（cargo 只会链接一份），blocking 仅 web_fetch 工具使用
 reqwest = { version = "0.13", features = ["blocking"] }
-image = "0.25"
 
 [dev-dependencies]
 tracing-subscriber = "0.3"
-futures-util = "0.3"
+
+# --- target 瘦身（Agent 工作流：不使用交互式断点调试）---
+# debug = 0：不生成调试符号（省 pdb）
+# incremental = false：关增量编译（省 incremental 目录；实测 cargo check 耗时无明显回退）
+[profile.dev]
+debug = 0
+incremental = false

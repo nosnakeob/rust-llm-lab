@@ -58,6 +58,10 @@ async fn main() -> Result<()> {
         .unwrap_or(0.7);
     let sample_len = env_usize("BENCH_LEN", SAMPLE_LEN);
     let rounds = env_usize("BENCH_ROUNDS", 3);
+    anyhow::ensure!(
+        rounds > 0 && sample_len > 1,
+        "need positive rounds and at least two tokens"
+    );
     let conf = InferenceConfig {
         sample_len,
         temperature,
@@ -97,7 +101,7 @@ async fn main() -> Result<()> {
     // 最后一轮的耗时拆分：提交 vs 惩罚 vs 采样
     if let Some((submit, penalty, sample)) = pipe.last_split() {
         let total = submit + penalty + sample;
-        let n = sample_len as f64;
+        let n = pipe.last_decode_stats().unwrap().tokens.max(1) as f64;
         if total > 0.0 {
             println!(
                 "split per token: submit {:.2}ms ({:.0}%) | penalty {:.2}ms ({:.0}%) | sample {:.2}ms ({:.0}%)",

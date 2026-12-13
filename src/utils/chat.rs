@@ -34,7 +34,19 @@ pub async fn load_template(tokenizer_repo: &str) -> Result<Value> {
     .await?;
     let file = File::open(pth)?;
     let mut json: Value = serde_json::from_reader(BufReader::new(file))?;
-    Ok(json["chat_template"].take())
+    if json["chat_template"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        return Ok(json["chat_template"].take());
+    }
+    let repo = crate::utils::hf::model_repo(tokenizer_repo)?;
+    let template = crate::utils::hf::fetch(&repo, "chat_template.jinja").await?;
+    let text = std::fs::read_to_string(template)?;
+    if text.trim().is_empty() {
+        bail!("empty chat template in {tokenizer_repo}");
+    }
+    Ok(Value::String(text))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -43,6 +55,7 @@ pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 #[derive(Debug, Clone, Serialize, new, PartialEq)]
@@ -56,7 +69,7 @@ pub struct Message {
 pub struct ChatContext {
     pub messages: Vec<Message>,
     add_generation_prompt: bool,
-    // qwen3 特有，渲染时作为模板上下文变量传入
+    // 渲染模板时传入思考模式开关
     pub enable_thinking: bool,
     env: Environment<'static>,
 }
@@ -91,7 +104,7 @@ impl ChatContext {
         let template_str = load_template(&tokenizer_repo)
             .await?
             .as_str()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("invalid template in {tokenizer_repo}"))?
             .to_string();
         Self::from_template(&template_str)
     }
@@ -121,11 +134,11 @@ impl ChatContext {
                 _ => Role::User,
             },
         };
-        self.messages.push(Message::new(
-            role,
-            // 带思考过程只取回答
-            content.split("</think>").last().unwrap(),
-        ));
+        if role == Role::Assistant {
+            self.push_assistant(content);
+        } else {
+            self.push_message(role, content);
+        }
     }
 
     /// 手动添加指定角色的消息
@@ -138,28 +151,25 @@ impl ChatContext {
         self.messages.push(Message::new(Role::System, content));
     }
 
-    /// 以 system 角色推送消息（不改变后续自动切换逻辑）
-    ///
-    /// 用于注入工具执行结果，结果会作为 system 消息出现在历史中，
-    /// 不会被后续 `push_msg` 的角色切换逻辑影响。
-    pub fn push_msg_system(&mut self, content: &str) {
-        self.messages.push(Message::new(Role::System, content));
+    pub fn push_tool(&mut self, content: &str) {
+        self.push_message(Role::Tool, content);
     }
 
     /// 推送 assistant 消息（直接指定，不走自动切换）
     pub fn push_assistant(&mut self, content: &str) {
-        self.messages.push(Message::new(Role::Assistant, content));
+        let answer = if content.trim_start().starts_with("<think>") {
+            content
+                .split_once("</think>")
+                .map_or(content, |(_, tail)| tail)
+        } else {
+            content
+        };
+        self.push_message(Role::Assistant, answer);
     }
 
     /// 清空消息历史，保留 system prompt
     pub fn clear_history(&mut self) {
-        let system_messages: Vec<_> = self
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::System)
-            .cloned()
-            .collect();
-        self.messages = system_messages;
+        self.messages.retain(|m| m.role == Role::System);
     }
 
     /// 渲染为模板字符串
@@ -192,11 +202,31 @@ impl ChatContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_chat_context_flow() -> anyhow::Result<()> {
+        let mut ctx = ChatContext::from_template("test")?;
+        ctx.push_message(Role::User, "保留</think>标签");
+        ctx.push_assistant("call");
+        ctx.push_tool("result");
+        ctx.push_assistant("answer");
+        assert_eq!(ctx.messages.len(), 4);
+        assert_eq!(ctx.messages[0].role, Role::User);
+        assert_eq!(ctx.messages[0].content, "保留</think>标签");
+        assert_eq!(ctx.messages[1].role, Role::Assistant);
+        assert_eq!(ctx.messages[1].content, "call");
+        assert_eq!(ctx.messages[2].role, Role::Tool);
+        assert_eq!(ctx.messages[2].content, "result");
+        assert_eq!(ctx.messages[3].role, Role::Assistant);
+        assert_eq!(ctx.messages[3].content, "answer");
+        ctx.clear_history();
+        assert!(ctx.messages.is_empty());
+        Ok(())
+    }
 
     /// 验证 push_msg 的角色自动切换逻辑（User → Assistant → User）
     #[tokio::test]
     async fn test_push_msg_role_switching() -> Result<()> {
-        let mut ctx = ChatContext::from_repo("Qwen/Qwen3-4B-Instruct-2507").await?;
+        let mut ctx = ChatContext::from_template("test")?;
 
         ctx.push_msg("hello");
         ctx.push_msg("hi");

@@ -1,12 +1,4 @@
 use serde::Deserialize;
-use strum::{Display, EnumString};
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ModelType {
-    Gguf,
-    Safetensors,
-}
 
 /// models.toml单个仓库配置（原始配置）
 #[serde_inline_default]
@@ -40,18 +32,6 @@ impl From<HubInfoRaw> for HubInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, EnumString, Display)]
-#[strum(serialize_all = "lowercase")]
-pub enum ModelArch {
-    Qwen3,
-    #[strum(serialize = "qwen3_vl")]
-    Qwen3VL,
-    #[strum(serialize = "qwen3_moe")]
-    Qwen3MoE,
-    #[strum(serialize = "qwen3_5")]
-    Qwen3_5,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,7 +41,7 @@ mod tests {
     fn test_hub_info_conversion() -> Result<()> {
         // tokenizer_repo 为 None 时应自动填充为 model_repo
         let raw = HubInfoRaw {
-            model_repo: "Qwen/Qwen3-8B".to_string(),
+            model_repo: "Qwen/Qwen3.5-2B".to_string(),
             model_file: "model.safetensors".to_string(),
             tokenizer_repo: None,
             default: true,
@@ -69,9 +49,9 @@ mod tests {
 
         let hub_info = HubInfo::from(raw);
 
-        assert_eq!(hub_info.model_repo, "Qwen/Qwen3-8B");
+        assert_eq!(hub_info.model_repo, "Qwen/Qwen3.5-2B");
         assert_eq!(hub_info.model_file, "model.safetensors");
-        assert_eq!(hub_info.tokenizer_repo, "Qwen/Qwen3-8B");
+        assert_eq!(hub_info.tokenizer_repo, "Qwen/Qwen3.5-2B");
         assert!(hub_info.default);
 
         Ok(())

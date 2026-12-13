@@ -9,8 +9,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use futures_util::TryStreamExt;
-use hf_hub::repository::{HFRepository, RepoTreeEntry, RepoTypeModel};
+use hf_hub::repository::{HFRepository, RepoTypeModel};
 use hf_hub::{HFClient, split_id};
 
 static CLIENT: OnceLock<HFClient> = OnceLock::new();
@@ -29,37 +28,40 @@ pub fn client() -> Result<HFClient> {
 }
 
 fn build_client() -> Result<HFClient> {
+    let mut builder = HFClient::builder();
+    // hf-hub 1.0 falls back to /tmp when Windows has USERPROFILE but no HOME.
+    if cfg!(windows)
+        && [
+            "HF_HUB_CACHE",
+            "HUGGINGFACE_HUB_CACHE",
+            "HF_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+        && let Some(home) = std::env::var_os("USERPROFILE")
+    {
+        builder = builder.cache_dir(std::path::PathBuf::from(home).join(".cache/huggingface/hub"));
+    }
     // 镜像站（hf-mirror）不认 HF_TOKEN：带上 token 会直接 401，
     // 所以指向非官方 endpoint 时只保留匿名客户端，让缓存里的匿名文件继续可用。
     if let Ok(endpoint) = std::env::var("HF_ENDPOINT") {
         if !endpoint.is_empty() && !endpoint.contains("huggingface.co") {
-            return HFClient::builder()
+            return builder
                 .endpoint(endpoint)
                 .token("")
                 .build()
                 .context("构建镜像站 HFClient 失败");
         }
     }
-    HFClient::new().context("构建 HFClient 失败")
+    builder.build().context("构建 HFClient 失败")
 }
 
-/// 取模型仓库句柄，`repo_id` 形如 `"Qwen/Qwen3-8B"`
+/// 取模型仓库句柄，`repo_id` 形如 `"Qwen/Qwen3.5-2B"`
 pub fn model_repo(repo_id: &str) -> Result<HFRepository<RepoTypeModel>> {
     let (owner, name) = split_id(repo_id);
     Ok(client()?.model(owner, name))
-}
-
-/// 只查本地缓存，绝不发网络请求
-pub async fn fetch_local(
-    repo: &HFRepository<RepoTypeModel>,
-    filename: &str,
-) -> Option<std::path::PathBuf> {
-    repo.download_file()
-        .filename(filename)
-        .local_files_only(true)
-        .send()
-        .await
-        .ok()
 }
 
 /// 下载单个文件，返回本地缓存路径
@@ -100,22 +102,4 @@ pub async fn fetch_many(
         .iter()
         .map(|f| repo.download_file().filename(f).send());
     Ok(futures_util::future::try_join_all(futures).await?)
-}
-
-/// 列出仓库中所有以 `prefix` 开头的文件路径（GGUF 分片探测）
-pub async fn list_files_with_prefix(
-    repo: &HFRepository<RepoTypeModel>,
-    prefix: &str,
-) -> Result<Vec<String>> {
-    let entries = repo.list_tree().recursive(true).send()?;
-    let mut entries = std::pin::pin!(entries);
-    let mut paths = Vec::new();
-    while let Some(entry) = entries.try_next().await? {
-        if let RepoTreeEntry::File { path, .. } = entry {
-            if path.starts_with(prefix) {
-                paths.push(path);
-            }
-        }
-    }
-    Ok(paths)
 }

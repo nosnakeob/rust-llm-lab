@@ -109,7 +109,7 @@ impl Agent {
 
                 // 有工具调用，执行并注入结果
                 for call in &tool_calls {
-                    info!("执行工具调用: {} {:?}", call.name, call.arguments);
+                    info!("执行工具调用: {}", call.name);
 
                     match self.tools.execute(&call.name, &call.arguments) {
                         Ok(result) => {
@@ -128,8 +128,6 @@ impl Agent {
                     }
                 }
 
-                // 通知模型继续生成（注入空白 assistant 标记，让模型继续）
-                self.pipe.push_assistant_continuation()?;
             }
         })
     }
