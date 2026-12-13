@@ -6,3 +6,15 @@
 .zed
 
 Cargo.lock
+
+.runtime/
+.env
+.env.*
+*.gguf
+*.cubin
+*.exe
+*.dll
+*.bak-*
+/measurements/
+/before.json
+/after.json

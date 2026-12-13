@@ -1,4 +1,4 @@
-# Rust 小模型实验室。默认运行 4B，模型 ID 为 qwen3_5.<变体>。
+# Rust 小模型实验室。默认运行 4B，模型 ID 为 <系列>.<变体>。
 [qwen3_5]
 
 [qwen3_5.4b_q4]
@@ -27,3 +27,11 @@ tokenizer_repo = "Qwen/Qwen3.5-0.8B"
 model_repo = "MegaPanchamZ/Qwen3.8-9B-abliterated-25-GGUF"
 model_file = "Qwen3.8-9B-abliterated-25.Q4_K_M.gguf"
 tokenizer_repo = "MegaPanchamZ/Qwen3.8-9B-abliterated-25"
+
+[bonsai.ptq1]
+model_repo = "prism-ml/Ternary-Bonsai-2-2B-GGUF"
+model_file = "Ternary-Bonsai-2-2B-PTQ1_0.gguf"
+
+[bonsai.q2]
+model_repo = "prism-ml/Ternary-Bonsai-2-2B-GGUF"
+model_file = "Ternary-Bonsai-2-2B-Q2_0.gguf"

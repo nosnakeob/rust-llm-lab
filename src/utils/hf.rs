@@ -46,14 +46,17 @@ fn build_client() -> Result<HFClient> {
     }
     // 镜像站（hf-mirror）不认 HF_TOKEN：带上 token 会直接 401，
     // 所以指向非官方 endpoint 时只保留匿名客户端，让缓存里的匿名文件继续可用。
-    if let Ok(endpoint) = std::env::var("HF_ENDPOINT") {
-        if !endpoint.is_empty() && !endpoint.contains("huggingface.co") {
-            return builder
-                .endpoint(endpoint)
-                .token("")
-                .build()
-                .context("构建镜像站 HFClient 失败");
-        }
+    if let Ok(endpoint) = std::env::var("HF_ENDPOINT")
+        && !endpoint.is_empty()
+        && !endpoint
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("https://huggingface.co")
+    {
+        return builder
+            .endpoint(endpoint)
+            .token("")
+            .build()
+            .context("构建镜像站 HFClient 失败");
     }
     builder.build().context("构建 HFClient 失败")
 }
@@ -86,20 +89,14 @@ pub async fn fetch(
         eprintln!("[hf] hit {filename}");
         return Ok(path);
     }
+    if std::env::var("HF_HUB_OFFLINE")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "yes" | "true" | "on"))
+    {
+        anyhow::bail!("离线缓存未命中 {filename}，可设置 STRATA_MODEL_DIR 或使用 --model 文件路径");
+    }
     eprintln!("[hf] miss {filename} -> network");
     let t0 = std::time::Instant::now();
     let r = repo.download_file().filename(filename).send().await;
     eprintln!("[hf] done {filename} {:.1}s", t0.elapsed().as_secs_f32());
     Ok(r?)
-}
-
-/// 并发下载多个文件，保持入参顺序
-pub async fn fetch_many(
-    repo: &HFRepository<RepoTypeModel>,
-    filenames: &[String],
-) -> Result<Vec<std::path::PathBuf>> {
-    let futures = filenames
-        .iter()
-        .map(|f| repo.download_file().filename(f).send());
-    Ok(futures_util::future::try_join_all(futures).await?)
 }

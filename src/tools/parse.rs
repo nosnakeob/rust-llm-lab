@@ -66,10 +66,11 @@ impl ToolCallParser {
         // 兼容模型直接输出 {"name": "...", "arguments": {...}} 的情况
         if results.is_empty() {
             let trimmed = output.trim();
-            if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                if let Some(call) = Self::parse_json_call(trimmed)? {
-                    results.push(call);
-                }
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && let Some(call) = Self::parse_json_call(trimmed)?
+            {
+                results.push(call);
             }
         }
 

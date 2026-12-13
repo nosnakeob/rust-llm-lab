@@ -9,7 +9,7 @@
 /// 2. 调用模型获取完整响应
 /// 3. 检测响应中的 `<tool_call>...</tool_call>` 块
 /// 4. 若有工具调用：执行工具，将结果注入上下文，重复步骤 2-4
-/// 5. 若无工具调用：清理输出中的 tool_call 块后流式输出给用户
+/// 5. 若无工具调用：清理输出中的 tool_call 块后输出给用户
 use anyhow::Result;
 use async_stream::try_stream;
 use futures_core::stream::Stream;
@@ -30,7 +30,11 @@ pub struct Agent {
 impl Agent {
     /// 默认模型 + 默认工具（read_file、web_fetch）
     pub async fn new() -> Result<Self> {
-        let mut agent = Self::with_model_and_tools("qwen3_5", ToolRegistry::new()).await?;
+        let mut agent = Self::with_model_and_tools(
+            &std::env::var("GEN_MODEL").unwrap_or(crate::Catalog::load()?.default_id().to_owned()),
+            ToolRegistry::new(),
+        )
+        .await?;
         agent.register_default_tools()?;
         Ok(agent)
     }
@@ -65,7 +69,7 @@ impl Agent {
     /// - 若已注册工具：模型可主动调用工具，系统自动执行并注入结果，循环直到输出最终回答
     /// - 若未注册工具：退化为普通对话
     ///
-    /// 返回清理后的流式输出（不含 tool_call 块）。
+    /// 按轮返回清理后的输出（不含 tool_call 块）。
     pub fn chat<'a>(
         &'a mut self,
         prompt: &'a str,
@@ -78,7 +82,7 @@ impl Agent {
         Box::pin(try_stream! {
             // 注入工具描述 system prompt（每轮现算，避免缓存与注册表不一致）
             let snippet = self.tools.system_prompt_snippet();
-            self.pipe.inject_system_prompt(&snippet)?;
+            self.pipe.inject_system_prompt(&snippet);
             // 推送用户消息
             self.pipe.push_user_message(prompt);
 
@@ -102,7 +106,7 @@ impl Agent {
                 let tool_calls: Vec<_> = ToolCallParser::parse(&raw_response)?;
 
                 if tool_calls.is_empty() {
-                    // 没有工具调用，流式输出清理后的内容并结束
+                    // 没有工具调用，输出清理后的内容并结束
                     yield ToolCallParser::strip(&raw_response);
                     break;
                 }
@@ -117,12 +121,12 @@ impl Agent {
                                 "<tool_result name=\"{}\">{}</tool_result>",
                                 call.name, result
                             );
-                            self.pipe.push_tool_result(&tool_result_msg)?;
+                            self.pipe.push_tool_result(&tool_result_msg);
                             yield format!("[工具 {} 调用成功]\n", call.name);
                         }
                         Err(e) => {
                             let err_msg = format!("<tool_result name=\"{}\">错误: {}</tool_result>", call.name, e);
-                            self.pipe.push_tool_result(&err_msg)?;
+                            self.pipe.push_tool_result(&err_msg);
                             yield format!("[工具 {} 调用失败: {}]\n", call.name, e);
                         }
                     }

@@ -7,16 +7,12 @@
 //! 流程：模型输出 <tool_call> → 框架执行工具 → 结果注入上下文 → 模型继续作答。
 
 use anyhow::Result;
-use candle_llm_chat::agent::Agent;
 use futures_util::{StreamExt, pin_mut};
 use std::io::Write;
+use strata_lab::agent::Agent;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("candle_llm_chat=info")
-        .init();
-
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let prompt = if prompt.is_empty() {
         "请访问 https://example.com 并总结页面内容".to_string()

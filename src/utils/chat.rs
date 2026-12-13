@@ -1,5 +1,4 @@
 use anyhow::{Error, Result, bail};
-use derive_new::new;
 use minijinja::Environment;
 use minijinja_contrib::pycompat;
 use serde::Serialize;
@@ -58,11 +57,19 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Clone, Serialize, new, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Message {
     pub role: Role,
-    #[new(into)]
     pub content: String,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -101,7 +108,7 @@ impl DerefMut for ChatContext {
 impl ChatContext {
     /// 从tokenizer repo创建ChatContext
     pub async fn from_repo(tokenizer_repo: &str) -> Result<Self> {
-        let template_str = load_template(&tokenizer_repo)
+        let template_str = load_template(tokenizer_repo)
             .await?
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("invalid template in {tokenizer_repo}"))?
@@ -192,9 +199,6 @@ impl ChatContext {
                 eos_token => "",
             })
             .map_err(Error::msg)?;
-        if std::env::var("Q35_DEBUG_PROMPT").is_ok() {
-            eprintln!("[prompt] {out:?}");
-        }
         Ok(out)
     }
 }

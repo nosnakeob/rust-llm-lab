@@ -64,7 +64,7 @@ impl WebFetchTool {
         let handle = std::thread::spawn(move || -> Result<String> {
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(timeout))
-                .user_agent("Mozilla/5.0 (compatible; candle-llm-chat/1.0)")
+                .user_agent("Mozilla/5.0 (compatible; strata-lab/0.6)")
                 .build()
                 .context("构建 HTTP 客户端失败")?;
 

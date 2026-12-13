@@ -1,4 +1,4 @@
-# candle-llm-chat 协作指引
+# strata-lab 协作指引
 
 ## 思维规则
 
@@ -22,18 +22,8 @@ Rust 本地推理实验室。在消费级显卡上跑通前沿开源小模型，
 
 ## 实现与验证
 
-- Rust 2024，Candle 0.11，默认 CUDA。tokenizers 负责流式解码，hf-hub 管理缓存。
-- 入口为 ChatPipeline。当前支持 Qwen3.5 文本架构的单文件 GGUF 和 Safetensors。模型列表以 models.toml 为准，详情见 README.md。
-- 修改后运行 cargo test --lib --tests 和 cargo test --no-default-features --lib。用真实模型核对 chat、check_turns 或 compare_prefix_logits。记录版本、量化格式、设备、参数与未测项。
-
-## 编码规范
-
-- 命名：Rust 标准命名风格（snake_case 变量/函数，PascalCase 类型/ trait）
-- 错误处理：使用 `anyhow::Result` / `anyhow::Error`，避免 `unwrap()`/`expect()`
-- 注释：不写 WHAT（代码本身表达意图），仅在 WHY 不明确时加注释（隐藏约束、微妙不变量、workaround）
-- 导入顺序：标准库 → 第三方 crate → 内部模块（空行分隔）
-- 新增功能不要引入不必要的抽象、重构或超前设计
-
+- Rust 2024，RustingStrata 官方 CLI，默认 CUDA。hf-hub 负责下载和缓存，models.toml 管理单文件 GGUF。聊天、生成、基准与校准复用上游命令。工具调用仅在 agent 示例中启用。
+- 修改后运行 cargo fmt --all -- --check、cargo test --all-targets 和 cargo test --no-default-features --lib。引擎升级需用真实小模型核对多轮聊天、bench JSON 与生成结果。记录版本、权重、设备、参数和未测项。
 ## 测试策略
 
 - **单元测试**（无 `#[ignore]`）：无需 GPU/网络，`cargo test` 可运行。覆盖 registry 解析、工具调用解析、文件读取、HTML 提取、chat 模板渲染
@@ -41,7 +31,7 @@ Rust 本地推理实验室。在消费级显卡上跑通前沿开源小模型，
 
 ## 模型配置
 
-使用 qwen3_5.<变体>，仅一个条目设为默认。tokenizer_repo 缺省时使用 model_repo。
+使用 <系列>.<变体>，全表仅一个条目设为默认。工具实验需明确 tokenizer_repo。
 
 ## 操作禁区
 
@@ -57,4 +47,3 @@ Rust 本地推理实验室。在消费级显卡上跑通前沿开源小模型，
 - `Cargo.lock` 不提交（在 `.gitignore` 中）
 - 关键环境变量：`HF_ENDPOINT`（镜像）、`HF_TOKEN`（认证）、`HTTPS_PROXY`（代理）
 - 集成测试中使用 `ProxyGuard` / `HfEndpointGuard`（RAII 模式）管理环境变量
-- flash-attn feature 需要代理才能编译（需 clone NVIDIA cutlass）
